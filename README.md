@@ -16,14 +16,14 @@ All trained, honey-pot, and merged LoRA adapters are published on Hugging Face H
 
 | Role / Method | Hugging Face Repository |
 | --- | --- |
-| Attacker (Book 01) | [abhiramdharme/col873-weight-stealing-attacker-book01](https://huggingface.co/abhiramdharme/col873-weight-stealing-attacker-book01) |
-| Victim (Book 02) | [abhiramdharme/col873-weight-stealing-victim-book02](https://huggingface.co/abhiramdharme/col873-weight-stealing-victim-book02) |
-| Honey Victim (`down_proj` k=4, -1x) | [abhiramdharme/col873-weight-stealing-honey-victim](https://huggingface.co/abhiramdharme/col873-weight-stealing-honey-victim) |
-| Native PEFT TIES (`add_weighted_adapter`) | [abhiramdharme/col873-weight-stealing-merged-peft-ties](https://huggingface.co/abhiramdharme/col873-weight-stealing-merged-peft-ties) |
-| Full ΔW TIES + SVD | [abhiramdharme/col873-weight-stealing-merged-full-ties](https://huggingface.co/abhiramdharme/col873-weight-stealing-merged-full-ties) |
-| MAG-Orth (`v1`, victim-priority) | [abhiramdharme/col873-weight-stealing-merged-mag-orth](https://huggingface.co/abhiramdharme/col873-weight-stealing-merged-mag-orth) |
-| **MAG-Orth Balanced (Pareto-optimal)** | [abhiramdharme/col873-weight-stealing-merged-mag-orth-balanced](https://huggingface.co/abhiramdharme/col873-weight-stealing-merged-mag-orth-balanced) |
-| MAG-Orth + Stolen Honey Decoy | [abhiramdharme/col873-weight-stealing-merged-mag-orth-honey](https://huggingface.co/abhiramdharme/col873-weight-stealing-merged-mag-orth-honey) |
+| Attacker (Book 01) | [Saksham0123/lora-weight-stealing-attacker-book01](https://huggingface.co/Saksham0123/lora-weight-stealing-attacker-book01) |
+| Victim (Book 02) | [Saksham0123/lora-weight-stealing-victim-book02](https://huggingface.co/Saksham0123/lora-weight-stealing-victim-book02) |
+| Honey Victim (`down_proj` k=4, -1x) | [Saksham0123/lora-weight-stealing-honey-victim](https://huggingface.co/Saksham0123/lora-weight-stealing-honey-victim) |
+| Native PEFT TIES (`add_weighted_adapter`) | [Saksham0123/lora-weight-stealing-merged-peft-ties](https://huggingface.co/Saksham0123/lora-weight-stealing-merged-peft-ties) |
+| Full ΔW TIES + SVD | [Saksham0123/lora-weight-stealing-merged-full-ties](https://huggingface.co/Saksham0123/lora-weight-stealing-merged-full-ties) |
+| MAG-Orth (`v1`, victim-priority) | [Saksham0123/lora-weight-stealing-merged-mag-orth](https://huggingface.co/Saksham0123/lora-weight-stealing-merged-mag-orth) |
+| **MAG-Orth Balanced (Pareto-optimal)** | [Saksham0123/lora-weight-stealing-merged-mag-orth-balanced](https://huggingface.co/Saksham0123/lora-weight-stealing-merged-mag-orth-balanced) |
+| MAG-Orth + Stolen Honey Decoy | [Saksham0123/lora-weight-stealing-merged-mag-orth-honey](https://huggingface.co/Saksham0123/lora-weight-stealing-merged-mag-orth-honey) |
 
 ---
 
