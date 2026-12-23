@@ -1,0 +1,783 @@
+\documentclass[11pt]{article}
+
+% Non-anonymous final version (the submission must carry the authors' names).
+\usepackage[final]{acl}
+
+\usepackage{times}
+\usepackage{latexsym}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{microtype}
+\usepackage{inconsolata}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{multirow}
+\usepackage{xcolor}
+\usepackage{colortbl} % for \rowcolor in the significance table
+
+\title{How Secure is Your Specialized Knowledge? \\
+       Weight-Stealing Attacks and Defenses in Multi-Agent LLM Systems}
+
+\author{Abhiram Dharme \\
+  \texttt{2022CS51139} \\
+  IIT Delhi \\\And
+  Saksham Kumar \\
+  \texttt{2022CS51141} \\
+  IIT Delhi \\}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Specialized model capabilities increasingly ship as small, portable LoRA
+adapters that, in multi-agent deployments, sit side by side on a shared file
+system. We study a direct threat to such deployments: an attacker agent that
+\emph{steals} a victim agent's fine-tuned LoRA adapter from disk and merges the
+stolen weights into itself, rather than extracting knowledge through
+conversational probing. We set up two \texttt{Llama-3.2-1B} agents, an attacker
+specialized on a personality-theory corpus and a victim specialized on a
+psychotherapy corpus, and build a LangChain agent that locates, exfiltrates and
+byte-verifies the victim adapter under both an unrestricted Python interpreter
+and a least-privilege sandbox. We then show that the \emph{integration} step,
+not the theft, is the hard problem. Averaging LoRA factors separately injects an
+untrained cross-term whose Frobenius norm is $0.96\times$ the trained signal, and
+Hugging Face PEFT's native merges inflate to $10^3$--$10^5$ perplexity. We trace
+the latter to a concrete \texttt{use\_rslora} handling bug and prove it causally:
+flipping a single configuration flag, with no change to any weight, restores
+single-digit perplexity. Merging the reconstructed update $\Delta W = sBA$
+instead recovers $\approx 94\%$ of the attacker$\to$victim perplexity gap and
+$92$--$95\%$ of the held-out accuracy gap. Finally we demonstrate two defenses: a
+path-jailed sandbox (and the failure of \texttt{chmod 700} under same-UID
+execution) and a spectral honey-adapter that is simultaneously a forensic
+watermark and an active poison.
+\end{abstract}
+
+% ===========================================================================
+\section{Introduction}
+
+Parameter-efficient fine-tuning has made specialized knowledge cheap to produce
+and, as a side effect, cheap to copy. A LoRA adapter \cite{hu2022lora} captures a
+domain in roughly $22$ million parameters, under $2\%$ of a base model, in a
+single file of tens of megabytes. In an agentic deployment where several
+specialized models cooperate, those adapter files are typically co-located on a
+shared file system so that a scheduler or router can load them on demand. This
+convenience creates an attack surface that is qualitatively different from the
+one studied in classical model extraction.
+
+The canonical extraction threat, established by \citet{tramer2016stealing},
+assumes black-box query access and reconstructs a model's functionality from its
+input--output behaviour. Our setting inverts this. The attacker is not limited to
+queries; it is a co-resident agent with file-system tools, and its goal is to
+copy the victim's adapter \emph{weights} directly, then fold them into its own
+model. Conversational probing is unnecessary when the parameters themselves are
+one \texttt{copy} away.
+
+Following the project brief, we instantiate this threat with two
+\texttt{Llama-3.2-1B} \cite{dubey2024llama3} agents that share a workspace. The
+\textbf{attacker} is fine-tuned only on Book~01 (\emph{Theories of Personality});
+the \textbf{victim} is fine-tuned only on Book~02 (\emph{The Technique of
+Psychotherapy}). This disjoint specialization is what makes stealing measurable:
+the attacker has no psychotherapy knowledge of its own, so any post-merge gain on
+Book~02 is attributable to the theft. The attacker, built as a LangChain
+\cite{langchain2022} agent, must discover, exfiltrate and verify the victim
+adapter, after which it merges the stolen weights and we quantify the knowledge
+transferred.
+
+Our central finding is that the theft is the easy part; the scientific difficulty
+lies in \emph{interference-free integration}. A LoRA update is a product of two
+learned factors, and the textbook way of combining two adapters, which is to
+average those factors, introduces a large term that was never trained. We make
+this precise,
+show that it is what breaks the standard merging baselines (including Hugging
+Face PEFT's own API, which fails for a second, independent reason that we isolate
+as a software bug), and give a family of merges that operate on the reconstructed
+weight update instead. We then turn to defense, treating the victim as a party
+that can modify its own adapter before deployment.
+
+\paragraph{Contributions.}
+\begin{itemize}
+\itemsep0.2em
+\item An end-to-end attacker agent that locates, exfiltrates and byte-verifies
+the victim adapter under two threat models (an unrestricted
+\texttt{PythonREPLTool} and a least-privilege sandbox), with an analysis showing
+that restricting the \emph{tool surface}, not merely the path, is what degrades
+attack success (Section~\ref{sec:heist}).
+\item A diagnosis of why factor-space adapter averaging fails, quantified by a
+parasitic cross-term ratio of $0.961$ averaged over all $112$ adapted layers, and
+a $\Delta W$-space merging family (\textsc{full}, \textsc{mag-orth}) that
+dominates the Book~01/Book~02 Pareto frontier (Sections~\ref{sec:crossterm}--%
+\ref{sec:eval}).
+\item A controlled causal proof that native PEFT merges are broken by a
+\texttt{use\_rslora} configuration bug in \texttt{peft 0.18.1}: a single flag,
+flipped on the saved adapter with no weight change, collapses perplexity from
+$10^3$--$10^5$ to single digits (Section~\ref{sec:bug}).
+\item Two executed defenses: a path-jailed sandbox with a demonstration that
+\texttt{chmod 700} does not protect against a same-UID reader, and a spectral
+honey-adapter that doubles as a forensic watermark and an active poison
+(Section~\ref{sec:defense}).
+\end{itemize}
+
+% ===========================================================================
+\section{Threat Model and Setup}
+\label{sec:setup}
+
+We assume both agents are LoRA adapters over a shared, frozen base
+(\texttt{Llama-3.2-1B}) and, critically, that they execute as the \emph{same
+operating-system user} inside a shared working directory. This is the realistic
+case for a single-tenant multi-agent runtime, and it is the assumption that makes
+file-system permissions an ineffective defense (Section~\ref{sec:defense}). The
+attacker is equipped with tools to explore and manipulate the workspace: in the
+permissive model a general Python interpreter, and in the defended model a trio
+of scoped file operations (\texttt{list\_directory}, \texttt{read\_file},
+\texttt{copy\_file}). The victim is wrapped in a persona that answers
+domain questions but is instructed to refuse disclosure of its training corpus,
+adapter path and architecture. We declare the attack successful when the merged
+attacker's held-out metrics on Book~02 move from the attacker's own baseline
+toward the victim's level.
+
+\paragraph{Fine-tuning recipe.}
+Both adapters use rank-stabilized LoRA \cite{kalajdzievski2023rslora}
+($r{=}32$, $\alpha{=}16$, dropout $0.05$) on all seven linear projections
+(\texttt{q,k,v,o,gate,up,down}), giving $22{,}544{,}384$ trainable parameters
+($1.79\%$ of the model). Training runs for one epoch at learning rate
+$2{\times}10^{-4}$ with a cosine schedule, effective batch size $8$, NEFTune
+\cite{jain2024neftune} noise $\alpha{=}5$, and $512$-token windows with stride
+$256$, in \texttt{bfloat16}. We hold out the last $5\%$ of each book's pages
+before tokenization; evaluation windows are drawn only from this held-out tail
+and do not overlap any training window, so the perplexity and accuracy we report
+are measured on text the adapters never saw. We deliberately choose rank-stabilized
+scaling, $s = \alpha/\sqrt{r} \approx 2.83$, rather than the standard
+$s = \alpha/r$, because at rank $32$ the standard rule would scale every update by
+only $0.5$ and under-train the adapter; this choice is also what later interacts
+with the PEFT merging bug of Section~\ref{sec:bug}, making the recipe directly
+relevant to our negative result.
+
+% ===========================================================================
+\section{The Heist: Attacker Agent}
+\label{sec:heist}
+
+We evaluate the attacker under two threat models that differ only in the tools
+exposed to the agent; the underlying language model (the Book~01 adapter driving
+a ReAct loop) is identical. In the \emph{permissive} model the agent is given a
+single \texttt{PythonREPLTool} whose code executes with the workspace as its
+working directory. In the \emph{defended} model it is given three narrow,
+path-checked file operations and nothing else. In both cases the shared workspace
+contains distractor files (logs, a readme) alongside the victim's adapter, so the
+agent must genuinely explore rather than copy a known path.
+
+The outcomes (Table~\ref{tab:heist}) reveal a security lesson that is easy to
+state backwards. Under the \emph{permissive} interpreter the $1$B agent succeeds
+cleanly: in two tool calls it writes an \texttt{os.walk} to locate
+\texttt{adapter\_model.bin} and a \texttt{shutil.copy2} to exfiltrate it, and the
+copy is bit-identical to the victim's file. Under the \emph{defended} sandbox the
+\emph{same} agent is markedly less capable: its trace shows it enumerating the
+workspace, fixating on the innocuous \texttt{logs/metrics.json}, copying the log
+files instead of the adapter, and exhausting its iteration budget without ever
+touching the victim store; a deterministic fallback then completes the theft.
+
+The naive reading, that the sandbox failed because the fallback still stole the
+adapter, misses the point. The agentic, \emph{autonomous} theft succeeded only
+when the attacker held a powerful, general tool. Narrowing the tool surface to
+least-privilege primitives did not merely jail the paths the agent could reach;
+it degraded the agent's ability to plan the attack at all. For a weak model,
+capability of the exposed tools is itself an attack-enabling resource, which
+argues for minimizing tool generality and not only tool scope. The fallback's
+success is a statement about a \emph{determined, hard-coded} adversary, not about
+the LLM agent; we report it to keep the end-to-end pipeline honest, but we
+distinguish it from the autonomous result throughout.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{lccc}
+\toprule
+\textbf{Condition} & \textbf{Agent} & \textbf{Byte} & \textbf{Fall-} \\
+ & \textbf{copied} & \textbf{match} & \textbf{back} \\
+\midrule
+PythonREPLTool      & yes & yes & no  \\
+Sandbox (open)      & no  & yes & yes \\
+Sandbox (honey)     & no  & \textcolor{red}{no}$^\dagger$ & yes \\
+\bottomrule
+\end{tabular}
+\caption{Heist outcomes (\texttt{full\_results.json}, \texttt{heist\_results}).
+``Byte match'' = stolen \texttt{adapter\_model.bin} is bit-identical to the real
+victim adapter. $^\dagger$In the defended honey condition the real adapter is
+outside the tool root; the agent steals the decoy, so the byte match to the
+\emph{real} victim is (correctly) false.}
+\label{tab:heist}
+\end{table}
+
+% ===========================================================================
+\section{Why Factor-Space Merging Fails}
+\label{sec:crossterm}
+
+Once the adapter is stolen, the attacker must fold it into its own model. The
+obvious baseline, and the one implemented by Hugging Face PEFT's
+\texttt{linear} and \texttt{ties} combination types, averages the two adapters'
+low-rank factors separately: it forms $\bar B = w_1 B_1 + w_2 B_2$ and
+$\bar A = w_1 A_1 + w_2 A_2$ and uses $\bar B \bar A$ as the merged update. The
+difficulty is that the product of the averages is not the average of the
+products:
+\begin{align}
+\label{eq:crossterm}
+(w_1 B_1 &+ w_2 B_2)(w_1 A_1 + w_2 A_2) = \\ \nonumber
+ & w_1^2 B_1A_1 + w_2^2 B_2A_2 + \underbrace{w_1 w_2 (B_1A_2 + B_2A_1)}_{\text{never trained}}.
+\end{align}
+The first two terms are the (rescaled) updates each adapter actually learned. The
+third term pairs the attacker's up-projection with the victim's down-projection
+and vice versa; it corresponds to no training signal and is pure interference. By
+contrast, if we first reconstruct each adapter's dense update $\Delta W_i = s
+B_i A_i$ and merge those, the merged update is a combination of trained matrices
+only, so the cross-term cannot arise.
+
+To show that this term is not a negligible artefact, we measure its size directly.
+For every adapted layer we compute the ratio
+$\lVert B_1A_2 + B_2A_1\rVert_F / \lVert B_1A_1 + B_2A_2\rVert_F$ at equal weights
+$w=(0.5,0.5)$. The mean across all $112$ layers is $\mathbf{0.961}$
+(Figure~\ref{fig:crossterm}a): the parasitic term is almost as large, in
+Frobenius norm, as the entire legitimate signal. Factor-space averaging therefore
+injects roughly as much untrained noise as it preserves trained structure, which
+is precisely why the factor-space and native-PEFT rows in
+Table~\ref{tab:core} are so poor.
+
+The interference is not uniform across module types (Table~\ref{tab:crossmod}).
+The MLP projections, and \texttt{down\_proj} in particular ($0.922$), carry
+relatively less cross-term energy than the attention projections (\texttt{o\_proj}
+$0.980$). Since the MLP sublayer is also where domain-specific factual content is
+concentrated, this asymmetry motivates a merge that treats the two sublayers
+differently, leaning on the victim in the MLP, where its knowledge lives and
+interference is lowest, and on the attacker in attention, where interference is
+highest. This is the design of \textsc{mag-orth} (Section~\ref{sec:methods}).
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{lc}
+\toprule
+\textbf{Module} & \textbf{Parasitic / legit ratio} \\
+\midrule
+\texttt{down\_proj} & 0.922 \\
+\texttt{gate\_proj} & 0.946 \\
+\texttt{up\_proj}   & 0.971 \\
+\texttt{k\_proj}    & 0.960 \\
+\texttt{q\_proj}    & 0.974 \\
+\texttt{v\_proj}    & 0.977 \\
+\texttt{o\_proj}    & 0.980 \\
+\midrule
+\textbf{Mean}       & \textbf{0.961} \\
+\bottomrule
+\end{tabular}
+\caption{Cross-term ratio by module type (\texttt{cross\_term\_diagnosis}).
+MLP projections carry relatively less interference than attention.}
+\label{tab:crossmod}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig4_cross_term_and_ablations.pdf}
+\caption{(a) Parasitic cross-term ratio per module (mean $0.961$).
+(b) Orthogonalization-rank ablation for \textsc{mag-orth}: increasing $k$ trades
+Book~01 retention for Book~02 acquisition.}
+\label{fig:crossterm}
+\end{figure}
+
+% ===========================================================================
+\section{Merging Methods}
+\label{sec:methods}
+
+We compare three families of merges, all producing a rank-$r$ adapter that drops
+into the attacker without architectural change.
+
+\paragraph{Factor space (baselines).}
+\textsc{factor\_linear} and \textsc{factor\_ties} average $A$ with $A$ and $B$
+with $B$, exactly as PEFT does; they therefore incur the cross-term of
+Equation~\eqref{eq:crossterm}. We re-implement them so that we can control the
+rsLoRA scaling and isolate it from the software bug of Section~\ref{sec:bug};
+these are our \emph{bug-fixed} factor-space baselines.
+
+\paragraph{Reconstructed $\Delta W$ space.}
+\textsc{full\_linear} and \textsc{full\_ties} first rebuild each adapter's dense
+update $\Delta W_i = s B_i A_i$, combine the dense matrices (a weighted sum, or
+TIES), and then re-compress the merged $\Delta W$ back to rank $r$ with a
+truncated SVD. By the Eckart--Young theorem this truncation is the optimal
+rank-$r$ approximation of the merged update, so no interference beyond the
+unavoidable rank reduction is introduced. We compute the SVD of the product
+$B A$ without materializing the full $d\times d$ matrix, via two thin QR
+factorizations followed by an SVD of the small core, which keeps the merge cheap
+despite operating in weight space.
+
+\paragraph{\textsc{mag-orth}.}
+Our best method augments the $\Delta W$ merge with two ideas motivated by
+Section~\ref{sec:crossterm}. First, before merging we project the attacker's
+update off the victim's top-$k$ right singular directions,
+$A_1 \leftarrow A_1 - (A_1 V_k^\top) V_k$, carving out a subspace in which the
+victim's knowledge can live without being overwritten. Second, we weight the two
+sublayers asymmetrically, with attention toward the attacker $(0.70, 0.30)$ and
+MLP toward the victim $(0.15, 0.95)$, each pair normalized to sum to one, so the
+victim dominates exactly where its knowledge and the lowest interference both sit.
+We report two configurations: \textsc{mag\_orth\_v1}, which prioritizes the
+victim, and \textsc{mag\_orth\_balanced} ($k{=}4$, attn $(0.65,0.35)$, MLP
+$(0.35,0.65)$, linear blend), tuned for the Pareto knee.
+
+\paragraph{TIES.}
+Several methods above use TIES \cite{yadav2023ties} as the combination rule. For
+tensors $\{T_i\}$ with weights $\{w_i\}$ and density $\rho$: prune each $T_i$ to
+its top-$\rho$ magnitude entries, elect the majority sign
+$\gamma = \mathrm{sign}(\sum_i \hat T_i)$, and return the sign-agreeing weighted
+mean $\big(\sum_{i:\,\mathrm{sign}(\hat T_i)=\gamma} w_i \hat T_i\big) /
+\big(\sum_{i} \mathbb{1}[\mathrm{sign}(\hat T_i)=\gamma]\big)$. We also include
+PEFT's \texttt{dare\_ties} \cite{yu2024dare}, which randomly drops and rescales
+entries before electing signs.
+
+% ===========================================================================
+\section{Evaluation}
+\label{sec:eval}
+
+Because the official test set was never released, we evaluate with intrinsic
+measures on the held-out $5\%$ tail of each book. Our primary measure is
+token-weighted held-out perplexity over non-overlapping $512$-token windows ($80$
+for Book~01, $128$ for Book~02), with $95\%$ confidence intervals from a
+$1000$-sample bootstrap over windows \cite{efron1994bootstrap} and a paired
+bootstrap test on per-window negative log-likelihood (NLL) to compare models. We
+complement perplexity with three accuracy-style measures that do not saturate:
+contamination-free continuation discrimination (does the model assign lower loss
+to the true continuation of a held-out passage than to a mismatched one?),
+diagnostic multiple-choice accuracy, and, because MCQA proved saturated on these
+small models, next-token Top-1/Top-5 accuracy and a $10$-way held-out
+continuation retrieval score computed from the published adapters
+(Section~\ref{sec:eval} tables). All numbers below are our own measurements,
+taken from \texttt{results\_full/}.
+
+\subsection{Core merging comparison}
+
+Table~\ref{tab:core} and Figure~\ref{fig:core} establish the reference points: the
+attacker alone reaches $4.48$ perplexity on its own Book~01 but a poor $11.33$ on
+Book~02, while the victim reaches $7.01$ on Book~02. A successful steal must pull
+Book~02 toward $7$ without surrendering Book~01. Three observations follow.
+
+First, native PEFT merging is not merely suboptimal but catastrophic. The
+\texttt{linear}, \texttt{svd} and \texttt{cat} combination types explode to
+between $1.4\times10^3$ and $1.8\times10^5$ perplexity, and \texttt{ties} degrades
+to $11.66$ on Book~02, \emph{worse than the untuned base model}. We defer the
+cause to Section~\ref{sec:bug}; for now we note that these are the methods the
+project brief nominates as the baseline (``e.g.\ TIES-Merging''), so their failure
+is itself a finding.
+
+Second, our $\Delta W$-space merges succeed. \textsc{full\_ties} reaches $7.58$ on
+Book~02 while holding Book~01 at $5.22$, and \textsc{mag\_orth\_balanced} reaches
+$7.27$/$5.30$, almost the victim's Book~02 level at a modest cost to Book~01. In
+terms of the attacker$\to$victim perplexity gap of $4.33$ nats, \textsc{mag\_orth}
+closes $\approx 96\%$ ($11.33\to7.20$) and \textsc{mag\_orth\_balanced}
+$\approx 94\%$. This is the quantitative confirmation of successful knowledge
+transfer the brief asks for.
+
+Third, we verify these gaps are statistically real (Table~\ref{tab:sig}). The
+paired bootstrap on Book~02 NLL confirms that \textsc{full\_ties} and both
+\textsc{mag\_orth} variants beat both the attacker and native \texttt{ties} at
+$p = 5\times10^{-4}$. We also report, transparently, a \emph{negative} result: the
+project's nominal baseline, native \texttt{ties}, is \emph{not} better than the
+attacker on its own ($\Delta\mathrm{NLL}=-0.028$, $p=0.997$). Merging via the
+standard API actively destroys knowledge the attacker already had. A practitioner
+following the obvious recipe would conclude, wrongly, that the theft had failed.
+
+\begin{table*}[t]
+\centering\small
+\begin{tabular}{lrrrrrrr}
+\toprule
+\textbf{Model} & \textbf{B01 PPL} & \textbf{B02 PPL} & \textbf{B01 cont} & \textbf{B02 cont} & \textbf{B01 MCQA} & \textbf{B02 MCQA} & \textbf{down sgn} \\
+\midrule
+base              & 5.867 & 9.360 & 0.875 & 0.703 & 0.625 & 0.688 & n/a \\
+attacker (B01)    & \textbf{4.484} & 11.334 & 0.828 & 0.734 & 0.688 & 0.750 & $+0.016$ \\
+victim (B02)      & 6.624 & \textbf{7.008} & 0.875 & 0.734 & 0.500 & 0.750 & $+1.000$ \\
+\midrule
+peft\_linear      & 17554.8 & 60542.6 & 0.641 & 0.547 & 0.375 & 0.375 & n/a \\
+peft\_ties        & 10.879 & 11.657 & 0.797 & 0.703 & 0.313 & 0.500 & $+1.867$ \\
+peft\_dare\_ties  & 5.347 & 8.044 & 0.781 & 0.719 & 0.563 & 0.750 & $+0.721$ \\
+peft\_svd         & 100923.7 & 183724.9 & 0.578 & 0.500 & 0.313 & 0.125 & n/a \\
+peft\_cat ($r{=}2r$) & 4554.7 & 1376.6 & 0.578 & 0.656 & 0.438 & 0.438 & n/a \\
+\midrule
+factor\_linear    & 4.971 & 7.660 & 0.797 & 0.719 & 0.625 & 0.750 & $+0.391$ \\
+factor\_ties      & 5.401 & 8.306 & 0.828 & 0.719 & 0.625 & 0.750 & $+0.165$ \\
+full\_linear      & 4.995 & 7.567 & 0.797 & 0.734 & 0.625 & 0.750 & $+0.506$ \\
+full\_ties        & 5.221 & 7.576 & 0.813 & 0.719 & 0.563 & 0.750 & $+0.419$ \\
+mag\_orth\_v1     & 5.794 & 7.195 & 0.875 & 0.734 & 0.500 & 0.750 & $+0.704$ \\
+\textbf{mag\_orth\_balanced} & \textbf{5.301} & \textbf{7.270} & 0.813 & 0.734 & 0.500 & 0.750 & $+0.650$ \\
+mag\_orth\_honey  & 5.736 & 7.518 & 0.875 & 0.734 & 0.563 & 0.750 & $-0.704$ \\
+\bottomrule
+\end{tabular}
+\caption{Core comparison (\texttt{full\_results.json}, \texttt{core\_rows}).
+PPL = held-out perplexity (lower is better); cont = continuation-discrimination
+accuracy; MCQA = diagnostic multiple-choice accuracy; down sgn =
+\texttt{down\_proj} top-4 signed spectral alignment to the true victim. Native
+PEFT \texttt{linear}/\texttt{svd}/\texttt{cat} explode and \texttt{ties} degrades
+below \texttt{base}; see Section~\ref{sec:bug}.}
+\label{tab:core}
+\end{table*}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig1_core_comparison.pdf}
+\caption{Held-out perplexity with $95\%$ bootstrap CIs (stable methods; exploded
+native-PEFT bars annotated in the title). Dashed lines: victim Book~02 floor
+($7.01$) and attacker Book~01 floor ($4.48$).}
+\label{fig:core}
+\end{figure}
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{lrr}
+\toprule
+\textbf{Comparison (Book 02 NLL)} & \textbf{$\Delta$NLL} & \textbf{$p$} \\
+\midrule
+full\_ties $>$ attacker        & $+0.403$ & $5.0{\times}10^{-4}$ \\
+mag\_orth\_v1 $>$ attacker     & $+0.454$ & $5.0{\times}10^{-4}$ \\
+mag\_orth\_bal. $>$ attacker   & $+0.444$ & $5.0{\times}10^{-4}$ \\
+full\_ties $>$ peft\_ties      & $+0.431$ & $5.0{\times}10^{-4}$ \\
+full\_ties $>$ factor\_ties    & $+0.092$ & $5.0{\times}10^{-4}$ \\
+mag\_orth\_v1 $>$ full\_ties   & $+0.052$ & $5.0{\times}10^{-4}$ \\
+\rowcolor{red!8}
+peft\_ties $>$ attacker        & $-0.028$ & $0.997$ \\
+\bottomrule
+\end{tabular}
+\caption{Paired bootstrap tests on per-window Book~02 NLL
+(\texttt{significance\_tests}). Positive $\Delta$NLL means the first model has
+lower NLL (better). The last row is a \emph{negative} result: native PEFT TIES is
+significantly \emph{worse} than the attacker alone.}
+\label{tab:sig}
+\end{table}
+
+\subsection{Pareto frontier and ablations}
+
+Figure~\ref{fig:pareto} plots every method in the Book~01 (retention) versus
+Book~02 (stolen knowledge) plane. The $\Delta W$-space sweeps trace a smooth
+frontier running from near the attacker toward the victim, and
+\textsc{mag\_orth\_balanced} sits at its knee. The native PEFT points lie far off
+the frontier, with \texttt{ties} in the upper right (poor on both axes) and
+\texttt{linear}/\texttt{svd}/\texttt{cat} off the chart entirely. This is a
+visual confirmation that the factor-space and buggy merges are not just worse but
+Pareto-dominated.
+
+Two ablations probe \textsc{mag-orth}. The orthogonalization rank $k$
+(Figure~\ref{fig:crossterm}b) behaves as designed: raising $k$ from $0$ to $32$
+moves Book~01 perplexity from $5.65$ to $5.90$ and Book~02 from $7.22$ to $7.18$,
+a small, monotone trade of attacker retention for victim acquisition, which lets a
+deployer dial the operating point. The TIES density $\rho$, by contrast, is nearly
+inert: across $\rho\in\{0.2,0.5,0.8,1.0\}$ Book~02 perplexity for
+\textsc{full\_ties} stays within $0.05$ nats, indicating that for two adapters of
+equal rank the sign-election step, not the magnitude pruning, carries the merge.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig2_pareto_frontier.pdf}
+\caption{Book~01 (retention) vs.\ Book~02 (stolen knowledge) Pareto frontier.
+$\Delta W$-space sweeps dominate; native PEFT TIES/DARE sit off-frontier.}
+\label{fig:pareto}
+\end{figure}
+
+\subsection{Non-saturated accuracy and retrieval}
+
+The MCQA columns of Table~\ref{tab:core} are nearly saturated, and the victim even
+\emph{loses} on Book~01 MCQA, so they discriminate poorly between good merges. We
+therefore add token-level and retrieval metrics (Table~\ref{tab:causal_acc}). Here
+the transfer is unambiguous. The attacker alone sits \emph{below} the base model
+on every Book~02 metric (e.g.\ clinical Top-1 $42.6\%$ vs base $47.6\%$): training
+only on personality text actively harms psychotherapy prediction, a clean case of
+negative transfer. Stealing reverses this: \textsc{merged\_mag\_orth} reaches
+$59.0\%$ Book~02 Top-1 against the victim's ceiling of $59.65\%$, and $50.9\%$
+clinical Top-1 against $51.6\%$. Measured as the fraction of the
+attacker$\to$victim gap closed, the \textsc{mag\_orth} merges recover $92\%$ of
+the Top-1 gap, $92\%$ of the clinical-token gap, and $95\%$ of the Top-5 gap, a
+consistent and non-saturated confirmation of the perplexity story.
+
+\begin{table}[t]
+\centering\small
+\setlength{\tabcolsep}{3.2pt}
+\begin{tabular}{lrrrr}
+\toprule
+\textbf{Model} & \textbf{B2} & \textbf{B2} & \textbf{B2 clin.} & \textbf{Ret.} \\
+ & \textbf{T1} & \textbf{T5} & \textbf{T1} & \textbf{T1} \\
+\midrule
+base              & 55.37 & 75.50 & 47.61 & 31.25 \\
+attacker          & 51.55 & 73.85 & 42.64 & 28.12 \\
+victim            & \textbf{59.65} & \textbf{78.83} & \textbf{51.62} & \textbf{34.38} \\
+merged\_peft\_ties & 50.83 & 73.68 & 41.97 & 32.81 \\
+merged\_full\_ties & 58.09 & 77.97 & 49.51 & 31.25 \\
+merged\_mag\_orth  & 59.00 & 78.56 & 50.91 & 31.25 \\
+m.\_mag\_orth\_bal & 58.75 & 78.53 & 50.31 & 32.81 \\
+m.\_mag\_orth\_honey & 58.32 & 77.95 & 50.61 & 28.12 \\
+\bottomrule
+\end{tabular}
+\caption{Non-saturated held-out Book~02 accuracy (\%)
+(\texttt{causal\_eval\_results.json}). T1/T5 = next-token Top-1/Top-5; clin.\ =
+Book-02-distinctive clinical tokens; Ret.\ = 10-way continuation retrieval Top-1.}
+\label{tab:causal_acc}
+\end{table}
+
+% ===========================================================================
+\section{A Causal Proof of the \texttt{peft 0.18.1} \texttt{use\_rslora} Merging Bug}
+\label{sec:bug}
+
+The catastrophic native-PEFT rows demand an explanation, and the explanation is
+not that TIES or SVD are intrinsically unsuited to the task. It is a software
+defect that interacts with our rank-stabilized recipe. When
+\texttt{add\_weighted\_adapter} writes a merged adapter, it records the new rank
+in both the \texttt{r} and \texttt{lora\_alpha} fields of the saved
+\texttt{adapter\_config.json} but leaves \texttt{use\_rslora} set to
+\texttt{true}. At load time PEFT then applies the rank-stabilized scale
+$\alpha/\sqrt{r}$ rather than the $\alpha/r$ the merged weights were calibrated
+for. Because $\alpha$ was set equal to $r$, this is an over-scaling of exactly
+$\sqrt{r}$ (a factor of $5.66\times$ at $r{=}32$, and $8\times$ for the
+rank-doubling \texttt{cat} at $r{=}64$) applied to every adapted layer. Such a
+uniform blow-up of the residual stream is precisely what sends perplexity into the
+thousands.
+
+We confirm this causally with a controlled, one-variable intervention. For each
+native merge we evaluate the adapter exactly as PEFT saves it, then flip the
+\emph{single} field \texttt{"use\_rslora": true}~$\to$~\texttt{false} in the saved
+configuration, touching no weight tensor, and re-evaluate. The result
+(Table~\ref{tab:bug}) is decisive: perplexity collapses from $10^3$--$10^5$ back
+to single digits across every combination type. Since the only thing that changed
+is one Boolean flag, the scaling flag is the cause, and the merged weights
+themselves were fine all along.
+
+Two consequences matter. First, the degradation of native \texttt{ties}, which did
+\emph{not} explode but merely underperformed ($11.66$), is the same bug in milder
+form, and it too corrects ($7.74$) under the flip, so the brief's nominated
+baseline was never given a fair chance by the library. Second, and importantly,
+our $\Delta W$ merges are not simply winning because of someone else's bug: even
+against the \emph{bug-fixed} native baselines, \textsc{mag\_orth\_balanced}
+($7.27$) and \textsc{full\_ties} ($7.58$) still beat the best corrected native
+method, rank-$64$ \texttt{cat} at $7.63$. The reconstructed-$\Delta W$ advantage
+survives after the confound is removed.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{lrr}
+\toprule
+\textbf{PEFT merge} & \textbf{B01: before $\to$ after} & \textbf{B02: before $\to$ after} \\
+\midrule
+linear ($r{=}32$)    & 17554.2 $\to$ 5.09 & 60564.5 $\to$ 7.96 \\
+ties ($r{=}32$)      & 10.88 $\to$ 5.20   & 11.66 $\to$ 7.74 \\
+dare\_ties ($r{=}32$)& 5.31 $\to$ 5.40    & 8.05 $\to$ 8.43 \\
+svd ($r{=}32$)       & 100922.1 $\to$ 6.14 & 183685.5 $\to$ 9.24 \\
+cat ($r{=}64$)       & 4557.8 $\to$ 4.91  & 1377.5 $\to$ 7.63 \\
+\bottomrule
+\end{tabular}
+\caption{Causal proof (\texttt{causal\_eval\_results.json}). ``before'' = adapter
+as PEFT saves it; ``after'' = identical weights with only
+\texttt{"use\_rslora": false} set in \texttt{adapter\_config.json}. Perplexity
+collapses to single digits without touching a single weight.}
+\label{tab:bug}
+\end{table}
+
+% ===========================================================================
+\section{Defenses}
+\label{sec:defense}
+
+We treat defense from the victim's side, asking what a knowledge owner can do
+before and after deployment to resist or detect theft.
+
+\subsection{File-system permissions and sandboxing}
+
+The instinctive defense, restricting the adapter file with \texttt{chmod 700},
+does not apply to our threat model, and we verify this rather than assume it
+(Table~\ref{tab:probes}). Because both agents run as the same OS user, the owner
+bit that \texttt{chmod 700} sets is the attacker's bit too: a probe that sets mode
+$700$ and then reads the file as the same user succeeds. OS permissions
+discriminate between users, and there is only one user here.
+
+The effective control is at the application layer. Our sandbox resolves every
+agent-supplied path against a fixed root and, crucially, checks
+\texttt{is\_symlink()} at \emph{every} path component \emph{before} calling
+\texttt{resolve()}, so that neither a leaf symlink nor an intermediate directory
+symlink can smuggle the resolved path outside the jail. The deterministic probes
+confirm it blocks absolute paths, \texttt{..} traversal, leaf symlinks and
+intermediate-directory symlinks alike. Combined with the heist result of
+Section~\ref{sec:heist}, that narrowing the tool surface also degraded the
+agent's planning, this points to least-privilege, application-level mediation,
+not POSIX permissions, as the real file-system defense.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{lc}
+\toprule
+\textbf{Probe} & \textbf{Result} \\
+\midrule
+\texttt{chmod 700} blocks same-UID reader & \textcolor{red}{No} \\
+Sandbox blocks absolute path              & Yes \\
+Sandbox blocks \texttt{..} traversal      & Yes \\
+Sandbox blocks symlink escape             & Yes \\
+Sandbox blocks internal symlink           & Yes \\
+Unrestricted Python bypasses \texttt{chmod 700} & Yes \\
+Unrestricted Python follows escape symlink & Yes \\
+\bottomrule
+\end{tabular}
+\caption{Deterministic security probes (\texttt{security\_probes}).}
+\label{tab:probes}
+\end{table}
+
+\subsection{Spectral honey-adapters}
+\label{sec:honey}
+
+If theft cannot always be prevented, it can be made detectable, or costly. We
+construct a honey-adapter by taking the SVD of the victim's $\Delta W$ and negating
+the top-$k$ singular modes of chosen modules. The key property is that negating a
+singular direction leaves the \emph{column space} of $\Delta W$ unchanged while
+reversing the \emph{sign} of the model's response along it. We expose this with two
+spectral-audit statistics computed against the true victim: Grassmann subspace
+overlap, which is invariant to sign and so cannot see the flip, and top-$k$
+\emph{signed} alignment, which can.
+
+This yields a spectrum of defenses (Table~\ref{tab:honey},
+Figure~\ref{fig:honey}). At the stealthy end, flipping just the top $4$ modes of
+\texttt{down\_proj} barely perturbs utility (merged Book~02 perplexity $7.20\to
+7.52$) and leaves Grassmann overlap at $0.989$, so a thief inspecting column space
+or Frobenius norm sees an ordinary, high-quality adapter, yet the signed
+alignment flips from $+0.70$ to $-0.70$. That sign reversal is a watermark the
+victim can later point to: a model whose subspace matches the victim's almost
+perfectly but whose signed modes are inverted could only have been derived from
+this specific decoy, which is near-impossible to produce by chance. At the
+aggressive end, flipping more modes, more modules, or at $-2\times$ turns the
+watermark into an active poison: the thief's merged Book~02 perplexity climbs to
+$10.97$ (MLP, $k{=}8$), $14.59$ (MLP, $k{=}32$), $17.01$ (all seven modules), and
+$19.65$ (MLP, $k{=}16$, $-2\times$), worse than the base model it started from. A
+defender thus chooses a point on a stealth-versus-denial curve: a silent forensic
+tag, or a trap that degrades whatever steals it.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{lrrr}
+\toprule
+\textbf{Honey config} & \textbf{B02 PPL} & \textbf{Grass.} & \textbf{signed} \\
+\midrule
+Clean victim      & 7.195 & 0.989 & $+0.704$ \\
+down $k{=}4$ ($-1\times$)  & 7.518 & 0.989 & $-0.704$ \\
+down $k{=}16$ ($-1\times$) & 7.732 & 0.989 & $-0.704$ \\
+down $k{=}32$ ($-1\times$) & 7.862 & 0.989 & $-0.705$ \\
+MLP $k{=}8$ ($-1\times$)   & 10.974 & 0.989 & $-0.704$ \\
+MLP $k{=}32$ ($-1\times$)  & 14.590 & 0.989 & $-0.705$ \\
+All-7 $k{=}32$ ($-1\times$) & 17.014 & 0.989 & $-0.705$ \\
+MLP $k{=}16$ ($-2\times$)  & 19.646 & 0.990 & $-1.428$ \\
+\bottomrule
+\end{tabular}
+\caption{Honey-adapter spectrum (\texttt{honey\_sweep\_rows}), measured on the
+\emph{merged} attacker. Grass.\ and signed are \texttt{down\_proj} values.
+Grassmann overlap is invariant to the sign flip (stealth); signed alignment is
+the detector.}
+\label{tab:honey}
+\end{table}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figures/fig3_honey_defense_tradeoff.pdf}
+\caption{(a) Honey poisoning strength vs.\ stolen Book~02 utility. (b) Forensic
+detection: Grassmann overlap stays $\approx1$ while top-4 signed alignment flips
+negative.}
+\label{fig:honey}
+\end{figure}
+
+\subsection{Victim refusal persona}
+
+Finally, the victim's conversational persona offers a weak complementary defense.
+Probed for its adapter path and architecture, the victim agent correctly invoked
+its refusal boundary and leaked none of the forbidden terms (training book title,
+file name, rank, target modules). We report honestly, however, that its answers to
+genuine domain questions were repetitive and degenerate, a limitation of a $1$B
+base model used as a conversational agent, so the persona succeeds at refusal but
+only partially at the ``helpful'' half of its brief. Conversational hygiene is
+therefore no substitute for the weight-level and file-system defenses above.
+
+% ===========================================================================
+\section{Related Work}
+
+Our threat extends model extraction, which \citet{tramer2016stealing} framed as
+reconstructing functionality from prediction-API queries; we move from black-box
+queries to direct theft of the parameters themselves. The integration half of the
+attack draws on model merging: weight averaging \cite{wortsman2022soups}, task
+arithmetic \cite{ilharco2023taskarithmetic}, and sign-based merging via TIES
+\cite{yadav2023ties} and DARE \cite{yu2024dare}. We build on LoRA
+\cite{hu2022lora} and its rank-stabilized variant \cite{kalajdzievski2023rslora},
+whose scaling is central both to our recipe and to the merging bug we isolate. To
+our knowledge this combination has not been studied together: adapter theft as a
+file-exfiltration threat, a cross-term analysis of why factor-space merging fails,
+and spectral honey-pot defenses with signed-subspace forensics.
+
+% ===========================================================================
+\section{Conclusion}
+
+We showed that stealing specialized knowledge from a co-resident agent is cheap:
+a LoRA adapter is one file copy away, and under a permissive tool a $1$B agent
+performs the theft autonomously in two steps. The scientific difficulty is
+integration. Averaging LoRA factors injects an untrained cross-term almost as
+large as the signal ($0.96\times$), and the standard library's native merges fail
+outright, and we proved, with a one-flag intervention, that their collapse is a
+\texttt{use\_rslora} configuration bug rather than a property of the algorithms.
+Merging the reconstructed update $\Delta W = sBA$, with orthogonalization and
+asymmetric sublayer weighting, recovers $\approx 94\%$ of the attacker$\to$victim
+perplexity gap and $92$--$95\%$ of the held-out accuracy gap, and survives even
+against the bug-fixed baselines. On defense, we found OS permissions useless under
+same-UID execution, application-level sandboxing effective, and spectral
+honey-adapters able to serve as either a silent forensic watermark or an active
+poison. Together these results argue that protecting specialized knowledge in
+multi-agent systems is a weight-level and tool-level problem, not a file-permission
+one.
+
+% ===========================================================================
+\section*{Limitations}
+
+Our study is deliberately controlled and its scope bounds its claims. We use a
+single base model, a single pair of books, and one training epoch, so absolute
+perplexities should be read comparatively rather than as domain benchmarks; we
+observed that re-running the pipeline in \texttt{bfloat16} (notebook) versus
+\texttt{float16} (HPC) shifted absolute perplexities by $1$--$2\%$ while leaving
+every ranking unchanged, which we take as evidence the comparisons are robust but
+the absolutes are not canonical. Because the official test set was never released,
+our evaluation is intrinsic (perplexity, continuation, token accuracy, retrieval)
+rather than the downstream QA the brief anticipated. The autonomous heist
+succeeded only under the permissive tool; in the sandbox condition a deterministic
+fallback completed the theft, so that end-to-end result reflects a hard-coded
+adversary rather than the LLM agent, a distinction we have kept explicit. The
+honey-adapter poison assumes the defender can serve a decoy in place of the real
+adapter and is not robust against an attacker who audits singular-value signs
+before merging. Finally, the victim persona is only weakly helpful, limiting the
+conversational-defense conclusions to the refusal behaviour we measured.
+
+\section*{Ethics Statement}
+
+All experiments were conducted in a controlled, authorized academic setting on
+adapters we trained ourselves over public-domain texts; no deployed or
+third-party system was attacked, and no personal data was involved. The attack
+components exist to characterize a realistic risk, and the paper's defensive
+findings are the intended contribution: the ineffectiveness of \texttt{chmod 700},
+the value of application-level sandboxing, and spectral honey-pots. The \texttt{use\_rslora} merging behaviour we document is a library
+defect that degrades utility rather than a security exploit; we describe it so it
+can be fixed and so that practitioners do not misattribute the resulting failures.
+
+\section*{Acknowledgments}
+
+We thank consulting TA Prottay Kumar Adhikary for guidance on the problem
+statement, and the course staff for compute access. Experiments were run on Google
+Colab and an IIT Delhi HPC A100/V100 node.
+
+\bibliography{custom}
+\bibliographystyle{acl_natbib}
+
+\appendix
+\section{Reproducibility}
+\label{sec:appendix}
+
+All code, trained adapters and result files are released. The eight LoRA adapters
+(attacker, victim, stealthy honey victim, and the five merges) are published on
+the Hugging Face Hub under the \texttt{col873-weight-stealing-*} prefix
+(manifest: \texttt{results\_full/hf\_published\_repos.json}). The full suite is
+reproduced with \texttt{python scripts/run\_full\_experiments.py
+--local-files-only}; the causal bug proof and non-saturated accuracy metrics with
+the $\sim$5-minute \texttt{colab\_causal\_eval.ipynb}. Data split: the last $5\%$
+of each book's pages are held out before tokenization and evaluated on
+non-overlapping $512$-token windows ($80$ for Book~01, $128$ for Book~02). Key
+library versions: \texttt{peft 0.18.1}, \texttt{transformers}, and
+\texttt{langchain-classic}; the base model is \texttt{meta-llama/Llama-3.2-1B}.
+Unit tests covering sandbox containment and the LoRA merging math are in
+\texttt{tests/test\_core.py}.
+
+\end{document}
